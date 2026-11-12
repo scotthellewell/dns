@@ -32,9 +32,13 @@ type Manager struct {
 	serverID   string
 	serverName string
 
-	// Connected peers
+	// Connected peers, one connection per peer server ID
 	peers   map[string]*peerConn
 	peersMu sync.RWMutex
+
+	// Server ID last seen behind each configured peer URL, so the dialer
+	// can skip dialing a peer that is already connected the other way
+	urlServerIDs map[string]string
 
 	// Channel for broadcasting local changes
 	changeChan chan *OpLogEntry
@@ -52,6 +56,10 @@ type Manager struct {
 
 	// Full sync data provider
 	fullSyncProvider FullSyncProvider
+
+	// Reconciliation with peers (see reconcile.go)
+	reconciler        Reconciler
+	reconcileInterval time.Duration
 
 	// Context for shutdown
 	ctx    context.Context
@@ -87,6 +95,9 @@ type peerConn struct {
 	connMu     sync.Mutex
 	state      *PeerState
 	manager    *Manager
+
+	// outbound is true when this server dialed the connection
+	outbound bool
 
 	// Outgoing message queue
 	sendChan chan *Message
@@ -128,15 +139,16 @@ func NewManager(db *bolt.DB, config *Config) (*Manager, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	m := &Manager{
-		config:     config,
-		oplog:      oplog,
-		db:         db,
-		serverID:   config.ServerID,
-		serverName: config.ServerName,
-		peers:      make(map[string]*peerConn),
-		changeChan: make(chan *OpLogEntry, 1000),
-		ctx:        ctx,
-		cancel:     cancel,
+		config:       config,
+		oplog:        oplog,
+		db:           db,
+		serverID:     config.ServerID,
+		serverName:   config.ServerName,
+		peers:        make(map[string]*peerConn),
+		urlServerIDs: make(map[string]string),
+		changeChan:   make(chan *OpLogEntry, 1000),
+		ctx:          ctx,
+		cancel:       cancel,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool {
 				return true // We authenticate via shared secret
@@ -483,9 +495,13 @@ func (m *Manager) connectToPeer(cfg PeerConfig) {
 		default:
 		}
 
-		err := m.dialPeer(cfg)
-		if err != nil {
-			log.Printf("[sync] Failed to connect to peer %s: %v", cfg.URL, err)
+		// Every node dials every other node, so the peer may already be
+		// connected through the connection it dialed to us. One connection
+		// per pair is enough; dialing again would only be rejected.
+		if !m.connectedViaURL(cfg.URL) {
+			if err := m.dialPeer(cfg); err != nil {
+				log.Printf("[sync] Failed to connect to peer %s: %v", cfg.URL, err)
+			}
 		}
 
 		// Wait before reconnecting
@@ -547,6 +563,7 @@ func (m *Manager) dialPeer(cfg PeerConfig) error {
 		url:      cfg.URL,
 		conn:     conn,
 		manager:  m,
+		outbound: true,
 		sendChan: make(chan *Message, 100),
 		ctx:      peerCtx,
 		cancel:   peerCancel,
@@ -562,28 +579,90 @@ func (m *Manager) dialPeer(cfg PeerConfig) error {
 		return fmt.Errorf("handshake: %w", err)
 	}
 
-	// Register peer
 	m.peersMu.Lock()
-	m.peers[peer.serverID] = peer
+	m.urlServerIDs[cfg.URL] = peer.serverID
 	m.peersMu.Unlock()
 
-	// Start peer workers
+	if !m.registerPeer(peer) {
+		peer.close()
+		return nil
+	}
+
+	m.runPeer(peer)
+	return nil
+}
+
+// runPeer starts the workers for a registered peer, requests the changes we
+// missed, and blocks until the connection ends.
+func (m *Manager) runPeer(peer *peerConn) {
 	go peer.readLoop()
 	go peer.writeLoop()
 	go peer.pingLoop(m.config.PingInterval)
+	go peer.reconcileLoop()
 
-	// Perform initial sync
+	// Both ends pull, since only one connection per pair survives
 	go m.performSync(peer)
 
-	// Wait for connection to close
 	<-peer.ctx.Done()
 
-	// Cleanup
-	m.peersMu.Lock()
-	delete(m.peers, peer.serverID)
-	m.peersMu.Unlock()
+	peer.close()
+	m.unregisterPeer(peer)
+}
 
-	return nil
+// preferredInitiator reports whether conn was initiated by the lower of the
+// two server IDs. Both ends compute the same answer, so when a pair has two
+// connections (each side dialed the other) they keep the same one.
+func (m *Manager) preferredInitiator(peer *peerConn) bool {
+	initiator, other := peer.serverID, m.serverID
+	if peer.outbound {
+		initiator, other = m.serverID, peer.serverID
+	}
+	return initiator < other
+}
+
+// registerPeer makes peer the connection for its server ID. It returns false
+// when an existing connection should be kept instead, in which case the
+// caller must close peer. A replaced connection is closed here, so no
+// connection is ever left running without being in m.peers, where it would
+// answer pings while never receiving broadcasts.
+func (m *Manager) registerPeer(peer *peerConn) bool {
+	m.peersMu.Lock()
+	defer m.peersMu.Unlock()
+
+	existing := m.peers[peer.serverID]
+	if existing != nil && existing != peer {
+		if m.preferredInitiator(existing) && !m.preferredInitiator(peer) {
+			log.Printf("[sync] Already connected to %s (%s), dropping duplicate connection",
+				peer.serverName, peer.serverID)
+			return false
+		}
+		log.Printf("[sync] Replacing existing connection to %s (%s)", peer.serverName, peer.serverID)
+		go existing.close()
+	}
+	m.peers[peer.serverID] = peer
+	return true
+}
+
+// unregisterPeer removes peer from m.peers, but only if it is still the
+// registered connection; a replacement may already have taken its place.
+func (m *Manager) unregisterPeer(peer *peerConn) {
+	m.peersMu.Lock()
+	defer m.peersMu.Unlock()
+	if m.peers[peer.serverID] == peer {
+		delete(m.peers, peer.serverID)
+	}
+}
+
+// connectedViaURL reports whether the server last seen at url is connected.
+func (m *Manager) connectedViaURL(url string) bool {
+	m.peersMu.RLock()
+	defer m.peersMu.RUnlock()
+	id, ok := m.urlServerIDs[url]
+	if !ok {
+		return false
+	}
+	_, connected := m.peers[id]
+	return connected
 }
 
 func (m *Manager) handleIncomingPeer(conn *websocket.Conn) {
@@ -606,23 +685,12 @@ func (m *Manager) handleIncomingPeer(conn *websocket.Conn) {
 		return
 	}
 
-	// Register peer
-	m.peersMu.Lock()
-	m.peers[peer.serverID] = peer
-	m.peersMu.Unlock()
+	if !m.registerPeer(peer) {
+		peer.close()
+		return
+	}
 
-	// Start peer workers
-	go peer.readLoop()
-	go peer.writeLoop()
-	go peer.pingLoop(m.config.PingInterval)
-
-	// Wait for connection to close
-	<-peer.ctx.Done()
-
-	// Cleanup
-	m.peersMu.Lock()
-	delete(m.peers, peer.serverID)
-	m.peersMu.Unlock()
+	m.runPeer(peer)
 }
 
 func (m *Manager) performHandshake(peer *peerConn, isInitiator bool) error {
@@ -1036,6 +1104,24 @@ func (p *peerConn) handleMessage(msg *Message) {
 	case MsgPong:
 		// Keepalive acknowledged
 
+	case MsgDigest:
+		var payload DigestPayload
+		if err := msg.ParsePayload(&payload); err != nil {
+			log.Printf("[reconcile] Failed to parse digest: %v", err)
+			return
+		}
+		go p.handleDigest(&payload) // may touch the database; see MsgState
+
+	case MsgState:
+		var payload StatePayload
+		if err := msg.ParsePayload(&payload); err != nil {
+			log.Printf("[reconcile] Failed to parse state: %v", err)
+			return
+		}
+		// Merging touches the database; keep it off the read loop so pings
+		// keep flowing while a large state is applied.
+		go p.handleState(&payload)
+
 	case MsgError:
 		var payload ErrorPayload
 		if err := msg.ParsePayload(&payload); err == nil {
@@ -1269,10 +1355,29 @@ func (p *peerConn) handleSyncResponse(payload *SyncResponsePayload) {
 	}
 }
 
+// peerWriteTimeout bounds a single websocket write to a peer.
+const peerWriteTimeout = 15 * time.Second
+
+// readTimeout is how long a peer may stay silent before its connection is
+// treated as dead: three missed pings.
+func (p *peerConn) readTimeout() time.Duration {
+	interval := p.manager.config.PingInterval
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	return 3 * interval
+}
+
 func (p *peerConn) readMessage() (*Message, error) {
 	// Note: No mutex here - gorilla/websocket supports one concurrent reader
 	// and one concurrent writer. The mutex is only needed for sendMessage
 	// to protect against concurrent writes (though our design has one writeLoop).
+	//
+	// Both ends ping every PingInterval, so a connection that stays silent
+	// for several intervals is dead (e.g. half-open after the peer restarted
+	// or a NAT dropped it). Without a deadline the read blocks forever and
+	// the dialer never reconnects.
+	p.conn.SetReadDeadline(time.Now().Add(p.readTimeout()))
 	_, data, err := p.conn.ReadMessage()
 	if err != nil {
 		return nil, err
@@ -1295,6 +1400,7 @@ func (p *peerConn) sendMessage(msg *Message) error {
 		return fmt.Errorf("marshal message: %w", err)
 	}
 
+	p.conn.SetWriteDeadline(time.Now().Add(peerWriteTimeout))
 	err = p.conn.WriteMessage(websocket.TextMessage, data)
 	if err != nil {
 		log.Printf("[sync] WriteMessage failed for peer %s: %v", p.serverID, err)

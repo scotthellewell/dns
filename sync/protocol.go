@@ -20,6 +20,10 @@ const (
 	MsgPing            = "ping"
 	MsgPong            = "pong"
 	MsgError           = "error"
+
+	// Reconciliation (see reconcile.go). Builds without it ignore these.
+	MsgDigest = "digest"
+	MsgState  = "state"
 )
 
 // Message is the wrapper for all sync protocol messages

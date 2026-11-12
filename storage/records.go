@@ -1,8 +1,6 @@
 package storage
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -25,10 +23,7 @@ func recordKey(zone, name, recordType string) string {
 // content (zone, name, type, data) rather than by their local UUID.
 // Format: {zone}:{name}:{type}:{data_hash}
 func RecordContentID(zone, name, recordType string, data json.RawMessage) string {
-	h := sha256.New()
-	h.Write(data)
-	dataHash := hex.EncodeToString(h.Sum(nil))[:16] // Use first 16 chars of hash
-	return fmt.Sprintf("%s:%s:%s:%s", zone, name, recordType, dataHash)
+	return fmt.Sprintf("%s:%s:%s:%s", zone, name, recordType, dataHash(recordType, data))
 }
 
 // CreateRecord creates a new DNS record.
@@ -46,6 +41,9 @@ func (s *Store) CreateRecord(record *Record) error {
 	if record.Data == nil {
 		return fmt.Errorf("record data required")
 	}
+	// Store names relative to the zone. A fully qualified name stored as-is
+	// is served with the zone appended twice.
+	record.Name = NormalizeRecordName(record.Name, record.Zone)
 
 	// Generate ID if not provided
 	if record.ID == "" {
@@ -99,9 +97,9 @@ func (s *Store) CreateRecord(record *Record) error {
 		// identity - an RRset carries a single TTL, so the same rdata at a
 		// different TTL is still a duplicate rather than a second record. Use
 		// UpdateRecord to change a TTL.
-		incoming := canonicalJSON(record.Data)
+		incoming := canonicalRecordData(record.Type, record.Data)
 		for _, r := range records {
-			if canonicalJSON(r.Data) == incoming {
+			if canonicalRecordData(r.Type, r.Data) == incoming {
 				// Duplicate found - skip adding
 				return fmt.Errorf("duplicate record exists")
 			}
@@ -109,6 +107,9 @@ func (s *Store) CreateRecord(record *Record) error {
 
 		// Append the new record
 		records = append(records, *record)
+		if err := clearTombstone(tx, RecordContentID(record.Zone, record.Name, record.Type, record.Data)); err != nil {
+			return err
+		}
 
 		// Save records
 		data, err := json.Marshal(records)
@@ -225,6 +226,7 @@ func (s *Store) UpdateRecord(record *Record) error {
 	if record.ID == "" {
 		return fmt.Errorf("record ID required for update")
 	}
+	record.Name = NormalizeRecordName(record.Name, record.Zone)
 
 	record.UpdatedAt = time.Now()
 
@@ -259,6 +261,19 @@ func (s *Store) UpdateRecord(record *Record) error {
 
 		if !found {
 			return ErrNotFound
+		}
+
+		// If the rdata changed, the old content is gone from the cluster's
+		// point of view; without a tombstone reconciliation would bring it back.
+		oldID := RecordContentID(oldRecord.Zone, oldRecord.Name, oldRecord.Type, oldRecord.Data)
+		newID := RecordContentID(record.Zone, record.Name, record.Type, record.Data)
+		if oldID != newID {
+			if err := tombstoneRecord(tx, &oldRecord, record.UpdatedAt); err != nil {
+				return err
+			}
+			if err := clearTombstone(tx, newID); err != nil {
+				return err
+			}
 		}
 
 		// Save updated records
@@ -409,6 +424,13 @@ func (s *Store) DeleteRecordByID(recordID string) error {
 		for _, r := range records {
 			if r.ID != recordID {
 				newRecords = append(newRecords, r)
+				continue
+			}
+			if err := tombstoneRecord(tx, &r, time.Now()); err != nil {
+				return err
+			}
+			if r.Type == "A" || r.Type == "AAAA" {
+				s.deletePTRForRecord(tx, &r)
 			}
 		}
 
@@ -456,10 +478,13 @@ func (s *Store) DeleteRecordByContentID(contentID string) error {
 		log.Printf("[sync] ID doesn't look like content ID, trying UUID fallback: %s", contentID)
 		return s.DeleteRecordByID(contentID)
 	}
-	zoneName, name, recordType, dataHash := parts[0], parts[1], parts[2], parts[3]
+	zoneName, name, recordType, hash := parts[0], parts[1], parts[2], parts[3]
+	// Older builds could send a fully qualified name; stored names are relative.
+	name = NormalizeRecordName(name, zoneName)
+	contentID = fmt.Sprintf("%s:%s:%s:%s", zoneName, name, recordType, hash)
 
 	// Validate hash format (should be 16 hex chars)
-	if len(dataHash) != 16 {
+	if len(hash) != 16 {
 		log.Printf("[sync] Invalid data hash length, trying UUID fallback: %s", contentID)
 		return s.DeleteRecordByID(contentID)
 	}
@@ -473,7 +498,8 @@ func (s *Store) DeleteRecordByContentID(contentID string) error {
 		// Get existing records
 		existing := recordsBucket.Get([]byte(key))
 		if existing == nil {
-			return nil // Already gone
+			// Already gone; remember the delete for reconciliation anyway
+			return putTombstone(tx, contentID, zoneName, name, recordType, time.Now())
 		}
 
 		var records []Record
@@ -481,25 +507,30 @@ func (s *Store) DeleteRecordByContentID(contentID string) error {
 			return err
 		}
 
-		// Find and remove the record with matching data hash
+		// Find and remove the record with matching data hash. Older builds
+		// hashed the raw bytes rather than canonical JSON; accept both.
 		found := false
 		newRecords := make([]Record, 0, len(records))
 		for _, r := range records {
-			h := sha256.New()
-			h.Write(r.Data)
-			rDataHash := hex.EncodeToString(h.Sum(nil))[:16]
-			if rDataHash == dataHash {
+			if !r.AutoManaged && (dataHash(r.Type, r.Data) == hash || legacyDataHash(r.Data) == hash) {
 				found = true
 				log.Printf("[sync] Deleting record by content: %s %s %s (local ID: %s)", zoneName, name, recordType, r.ID)
-				// Skip this record (delete it)
+				if err := tombstoneRecord(tx, &r, time.Now()); err != nil {
+					return err
+				}
+				if r.Type == "A" || r.Type == "AAAA" {
+					s.deletePTRForRecord(tx, &r)
+				}
 			} else {
 				newRecords = append(newRecords, r)
 			}
 		}
 
 		if !found {
+			// Remember the delete anyway, so that reconciliation does not
+			// bring the record back from a node that missed it.
 			log.Printf("[sync] Record not found by content ID: %s", contentID)
-			return nil // Not found - might already be deleted
+			return putTombstone(tx, contentID, zoneName, name, recordType, time.Now())
 		}
 
 		// Save or delete key
@@ -536,6 +567,7 @@ func (s *Store) DeleteRecordByContentID(contentID string) error {
 // DeleteRecord deletes a specific record by ID from a record set.
 // For A/AAAA records, it deletes the associated PTR record.
 func (s *Store) DeleteRecord(zoneName, name, recordType, recordID string) error {
+	name = NormalizeRecordName(name, zoneName)
 	var deletedRecordData json.RawMessage // Capture for sync after transaction
 
 	err := s.db.Update(func(tx *bolt.Tx) error {
@@ -564,6 +596,9 @@ func (s *Store) DeleteRecord(zoneName, name, recordType, recordID string) error 
 				deletedRecord = r
 				deletedRecordData = r.Data // Capture for sync
 				found = true
+				if err := tombstoneRecord(tx, &r, time.Now()); err != nil {
+					return err
+				}
 			} else {
 				newRecords = append(newRecords, r)
 			}
@@ -624,6 +659,7 @@ func (s *Store) DeleteRecord(zoneName, name, recordType, recordID string) error 
 
 // DeleteRecordsByType deletes all records of a specific type for a zone/name.
 func (s *Store) DeleteRecordsByType(zoneName, name, recordType string) error {
+	name = NormalizeRecordName(name, zoneName)
 	return s.db.Update(func(tx *bolt.Tx) error {
 		recordsBucket := tx.Bucket([]byte("records"))
 		zonesBucket := tx.Bucket([]byte("zones"))
@@ -639,6 +675,11 @@ func (s *Store) DeleteRecordsByType(zoneName, name, recordType string) error {
 
 		if err := recordsBucket.Delete([]byte(key)); err != nil {
 			return err
+		}
+		for i := range records {
+			if err := tombstoneRecord(tx, &records[i], time.Now()); err != nil {
+				return err
+			}
 		}
 
 		// Update zone serial
@@ -800,13 +841,13 @@ func (s *Store) createPTRForRecord(tx *bolt.Tx, record *Record, zone *Zone) erro
 		if err := json.Unmarshal(record.Data, &data); err != nil {
 			return fmt.Errorf("unmarshal A record data: %w", err)
 		}
-		ip = net.ParseIP(data.IP)
+		ip = net.ParseIP(data.GetIP())
 	case "AAAA":
 		var data AAAARecordData
 		if err := json.Unmarshal(record.Data, &data); err != nil {
 			return fmt.Errorf("unmarshal AAAA record data: %w", err)
 		}
-		ip = net.ParseIP(data.IP)
+		ip = net.ParseIP(data.GetIP())
 	default:
 		return fmt.Errorf("unsupported record type for PTR: %s", record.Type)
 	}
@@ -1065,14 +1106,13 @@ func ipToReverseName(ip net.IP, zone *Zone) string {
 			return ""
 		}
 
-		// Build the host part in reverse order
+		// Host octets, least significant first: 10.0.0.44 in 0.10.in-addr.arpa
+		// is 44.0 (44.0.0.10.in-addr.arpa). The loop already produces that
+		// order; it used to be reversed again, giving 0.44 for any zone wider
+		// than a /24.
 		var parts []string
 		for i := 3; i >= zoneOctets; i-- {
 			parts = append(parts, fmt.Sprintf("%d", ip4[i]))
-		}
-		// Reverse to get correct order (least significant first)
-		for i := 0; i < len(parts)/2; i++ {
-			parts[i], parts[len(parts)-1-i] = parts[len(parts)-1-i], parts[i]
 		}
 		return strings.Join(parts, ".")
 	}
@@ -1146,6 +1186,7 @@ func (s *Store) BulkCreateRecords(records []Record) error {
 				record.CreatedAt = now
 			}
 			record.UpdatedAt = now
+			record.Name = NormalizeRecordName(record.Name, record.Zone)
 
 			key := recordKey(record.Zone, record.Name, record.Type)
 
@@ -1156,7 +1197,20 @@ func (s *Store) BulkCreateRecords(records []Record) error {
 				json.Unmarshal(data, &existing)
 			}
 
+			duplicate := false
+			for _, r := range existing {
+				if canonicalRecordData(r.Type, r.Data) == canonicalRecordData(record.Type, record.Data) {
+					duplicate = true
+					break
+				}
+			}
+			if duplicate {
+				continue
+			}
 			existing = append(existing, *record)
+			if err := clearTombstone(tx, RecordContentID(record.Zone, record.Name, record.Type, record.Data)); err != nil {
+				return err
+			}
 
 			data, err := json.Marshal(existing)
 			if err != nil {
@@ -1199,61 +1253,12 @@ func (s *Store) BulkCreateRecords(records []Record) error {
 	})
 }
 
-// DeduplicateRecords removes duplicate records from the database.
-// Two records are considered duplicates if they have the same Zone, Name, Type, and Data.
-// Returns the number of duplicates removed.
+// DeduplicateRecords removes duplicate records from the database and returns
+// the number of repairs made. It runs the same repair as startup and peer
+// reconciliation (see RepairRecords), which also merges copies whose names or
+// JSON encodings differ but mean the same record.
 func (s *Store) DeduplicateRecords() (int, error) {
-	var removedCount int
-
-	err := s.db.Update(func(tx *bolt.Tx) error {
-		recordsBucket := tx.Bucket([]byte("records"))
-		if recordsBucket == nil {
-			return nil
-		}
-
-		// Iterate over all record keys
-		c := recordsBucket.Cursor()
-		for k, v := c.First(); k != nil; k, v = c.Next() {
-			var records []Record
-			if err := json.Unmarshal(v, &records); err != nil {
-				continue
-			}
-
-			if len(records) <= 1 {
-				continue
-			}
-
-			// Build a map of unique records by data content
-			seen := make(map[string]bool)
-			var uniqueRecords []Record
-
-			for _, r := range records {
-				// Create a key from the record's data (ignoring ID and timestamps)
-				dataKey := fmt.Sprintf("%s:%s:%s:%s:%d", r.Zone, r.Name, r.Type, string(r.Data), r.TTL)
-				if !seen[dataKey] {
-					seen[dataKey] = true
-					uniqueRecords = append(uniqueRecords, r)
-				} else {
-					removedCount++
-				}
-			}
-
-			// Update if we removed any duplicates
-			if len(uniqueRecords) < len(records) {
-				data, err := json.Marshal(uniqueRecords)
-				if err != nil {
-					return err
-				}
-				if err := recordsBucket.Put(k, data); err != nil {
-					return err
-				}
-			}
-		}
-
-		return nil
-	})
-
-	return removedCount, err
+	return s.RepairRecords()
 }
 
 // canonicalJSON renders JSON with map keys in a stable order so that two

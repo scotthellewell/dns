@@ -14,9 +14,13 @@ var (
 	// Global sync hook - set by main when sync is enabled
 	syncHook SyncHook
 
-	// skipSyncHook is used to disable the sync hook when applying remote changes
-	// to prevent changes from being broadcast back to the source
-	skipSyncHook atomic.Bool
+	// skipSyncHook counts remote applies in progress; while it is non-zero the
+	// sync hook is disabled so received changes are not broadcast back out.
+	// It is a counter, not a flag: changes from several peers are applied
+	// concurrently, and with a flag the first apply to finish re-enabled the
+	// hook while the others were still running, so their changes were echoed
+	// to the whole cluster as new local changes.
+	skipSyncHook atomic.Int32
 )
 
 // SetSyncHook sets the global sync hook function
@@ -27,15 +31,15 @@ func SetSyncHook(hook SyncHook) {
 // WithSyncHookDisabled runs the given function with the sync hook disabled.
 // This is used when applying remote changes to prevent re-broadcasting.
 func WithSyncHookDisabled(fn func() error) error {
-	skipSyncHook.Store(true)
-	defer skipSyncHook.Store(false)
+	skipSyncHook.Add(1)
+	defer skipSyncHook.Add(-1)
 	return fn()
 }
 
 // applyingRemote reports whether a change received from a cluster peer is
 // currently being applied.
 func applyingRemote() bool {
-	return skipSyncHook.Load()
+	return skipSyncHook.Load() > 0
 }
 
 // recordChange records a change for synchronization if sync is enabled
@@ -46,7 +50,7 @@ func recordChange(entityType, entityID, tenantID, operation string, data interfa
 	}
 
 	// Skip if we're in the middle of applying a remote change
-	if skipSyncHook.Load() {
+	if applyingRemote() {
 		log.Printf("[storage] sync hook disabled (applying remote), skipping: %s %s %s", entityType, entityID, operation)
 		return
 	}

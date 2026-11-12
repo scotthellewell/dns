@@ -307,6 +307,15 @@ func main() {
 
 	log.Printf("Storage initialized at %s", store.DataDir())
 
+	// Fix fully qualified names, duplicate records and stale auto PTRs before
+	// anything is served or compared with peers. Serial bumps from this are
+	// announced to peers once sync is up (AnnounceZoneSerials).
+	if n, err := store.RepairRecords(); err != nil {
+		log.Printf("Warning: record repair failed: %v", err)
+	} else if n > 0 {
+		log.Printf("Repaired %d records at startup", n)
+	}
+
 	// Initialize cluster sync manager (always, so API endpoints work)
 	var syncMgr *sync.Manager
 	syncConfig := loadSyncConfig(store)
@@ -877,6 +886,9 @@ func initSyncManager(store *storage.Store, cfg *config.SyncConfig) *sync.Manager
 	// Set up full sync provider to enumerate all data
 	mgr.SetFullSyncProvider(createFullSyncProvider(store))
 
+	// Reconcile records with peers whenever their data differs
+	mgr.SetReconciler(&recordReconciler{store: store, onRepair: mgr.RefreshConfig})
+
 	// Set up storage hook to record changes
 	storage.SetSyncHook(func(entityType, entityID, tenantID, operation string, data interface{}) error {
 		return mgr.RecordChange(entityType, entityID, tenantID, operation, data)
@@ -1005,6 +1017,41 @@ func repairSyncEntries(mgr *sync.Manager, store *storage.Store) {
 	} else if repaired > 0 {
 		log.Printf("[sync-repair] Repaired %d missing entries", repaired)
 	}
+}
+
+// recordReconciler lets the sync manager compare and merge DNS records with
+// peers (see sync/reconcile.go and storage/reconcile.go).
+type recordReconciler struct {
+	store    *storage.Store
+	onRepair func()
+}
+
+// Digest repairs local records first, so duplicates and stray names are
+// cleaned up on every comparison rather than only at startup.
+func (r *recordReconciler) Digest() (string, error) {
+	n, err := r.store.RepairRecords()
+	if err != nil {
+		log.Printf("[reconcile] Record repair failed: %v", err)
+	} else if n > 0 && r.onRepair != nil {
+		r.onRepair()
+	}
+	return r.store.RecordDigest()
+}
+
+func (r *recordReconciler) State() (json.RawMessage, error) {
+	states, err := r.store.RecordStates()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(states)
+}
+
+func (r *recordReconciler) Merge(raw json.RawMessage) (int, error) {
+	var states []storage.RecordState
+	if err := json.Unmarshal(raw, &states); err != nil {
+		return 0, err
+	}
+	return r.store.MergeRecordStates(states)
 }
 
 // createApplyCallback creates a callback function to apply remote changes to local storage

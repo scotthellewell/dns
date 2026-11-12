@@ -41,6 +41,7 @@ var (
 	BucketSyncOpLog          = []byte("sync_oplog")
 	BucketSyncPeers          = []byte("sync_peers")
 	BucketGeofeed            = []byte("geofeed")
+	BucketRecordTombstones   = []byte("record_tombstones")
 )
 
 // All buckets to create on init
@@ -72,6 +73,7 @@ var allBuckets = [][]byte{
 	BucketSyncOpLog,
 	BucketSyncPeers,
 	BucketGeofeed,
+	BucketRecordTombstones,
 }
 
 // Certificate keys
