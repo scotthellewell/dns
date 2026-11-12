@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -752,8 +753,12 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 func (s *Server) handleRequest(w dns.ResponseWriter, r *dns.Msg) {
 	// Add panic recovery to catch any issues
 	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("[PANIC] handleRequest panic: %v", r)
+		if rec := recover(); rec != nil {
+			q := "?"
+			if r != nil && len(r.Question) > 0 {
+				q = fmt.Sprintf("%s %s", r.Question[0].Name, dns.TypeToString[r.Question[0].Qtype])
+			}
+			log.Printf("[PANIC] handleRequest panic for %s from %s: %v\n%s", q, w.RemoteAddr(), rec, debug.Stack())
 		}
 	}()
 

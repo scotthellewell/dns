@@ -3,6 +3,8 @@ package resolver
 import (
 	"net"
 	"testing"
+
+	"github.com/scott/dns/config"
 )
 
 func TestIPv4ToReverseName(t *testing.T) {
@@ -191,5 +193,28 @@ func TestIPv6RoundTrip(t *testing.T) {
 		if !ip.Equal(recovered) {
 			t.Errorf("Round trip failed for %s: got %s", ipStr, recovered)
 		}
+	}
+}
+
+// Forward zones have no Network. A reverse lookup that missed the static PTRs
+// used to call Network.Contains on them and panic, so the client got no reply.
+func TestLookupPTRSkipsForwardZones(t *testing.T) {
+	_, reverseNet, _ := net.ParseCIDR("10.1.0.0/24")
+	r := New(&config.ParsedConfig{
+		Zones: []config.ParsedZone{
+			{Name: "example.com."}, // forward zone: Network is nil
+			{Name: "0.1.10.in-addr.arpa.", Network: reverseNet, TTL: 300},
+		},
+		PTRRecords: map[string]config.ParsedPTRRecord{},
+	})
+
+	if _, _, found := r.LookupPTR("2.127.168.192.in-addr.arpa."); found {
+		t.Error("found a PTR for an address in no zone")
+	}
+	if _, _, found := r.LookupPTR("5.0.1.10.in-addr.arpa."); !found {
+		t.Error("no PTR generated for an address in the reverse zone")
+	}
+	if _, _, found := r.LookupA("host.example.com."); found {
+		t.Error("forward lookup matched a zone with no network")
 	}
 }

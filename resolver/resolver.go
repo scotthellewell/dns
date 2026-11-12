@@ -353,7 +353,7 @@ func (r *Resolver) LookupPTR(reverseName string) (hostname string, ttl uint32, f
 		if zone.IsIPv6 != isIPv6 {
 			continue
 		}
-		if zone.Network.Contains(ip) {
+		if zone.Network != nil && zone.Network.Contains(ip) {
 			hostname := GenerateHostname(ip, zone)
 			return hostname, zone.TTL, true
 		}
@@ -380,7 +380,7 @@ func (r *Resolver) LookupA(hostname string) (ip net.IP, ttl uint32, found bool) 
 			continue
 		}
 		if ip, ok := r.matchHostnameToIP(hostname, zone); ok {
-			if zone.Network.Contains(ip) {
+			if zone.Network != nil && zone.Network.Contains(ip) {
 				return ip, zone.TTL, true
 			}
 		}
@@ -419,7 +419,7 @@ func (r *Resolver) LookupAAAA(hostname string) (ip net.IP, ttl uint32, found boo
 			continue
 		}
 		if ip, ok := r.matchHostnameToIP(hostname, zone); ok {
-			if zone.Network.Contains(ip) {
+			if zone.Network != nil && zone.Network.Contains(ip) {
 				return ip, zone.TTL, true
 			}
 		}
