@@ -8,7 +8,7 @@
 # - SSH access as 'dns' user to target servers (dns-1, dns-2)
 # - SSH access as 'root' to Proxmox hosts (dns-3, dns-4 in LXC containers)
 # - SSH access as 'admin' to Paradox CHR (dns-5 in container)
-# - skopeo installed (brew install skopeo) for CHR deployment
+# - podman (brew install podman), or docker + skopeo, for CHR deployment
 # - Server IPs defined in environment or below
 #
 
@@ -34,6 +34,11 @@ CHR_CONTAINER_DIR="${CHR_CONTAINER_DIR:-disk1/containers}"
 CHR_CONTAINER_NAME="${CHR_CONTAINER_NAME:-dns-server}"
 CHR_VETH="${CHR_VETH:-veth-dns}"
 CHR_MOUNTLIST="${CHR_MOUNTLIST:-dns-data}"
+# The CHR has 2 GiB shared with RouterOS and Routinator. Without a cap the
+# kernel OOM-kills dns-server (it was down Nov 1-11, 2026). The env list holds
+# GOMEMLIMIT so the Go GC works to stay under the cap.
+CHR_ENVLIST="${CHR_ENVLIST:-dns-envs}"
+CHR_MEMORY_MAX="${CHR_MEMORY_MAX:-450MiB}"
 # Optional SSH jump host for the CHR (e.g. dns@23.148.184.39), for when this
 # machine's route to Paradox arrives from outside the CHR's mgmt-allowed list
 CHR_JUMP="${CHR_JUMP:-}"
@@ -252,36 +257,48 @@ deploy_to_lxc() {
 # Build Docker image for CHR (MikroTik container)
 # Sets DOCKER_IMAGE_TAR to the path of the built tar file
 build_docker_image() {
-    log "Building Docker image for CHR deployment..."
+    log "Building container image for CHR deployment..."
     cd "$REPO_DIR"
-    
-    # Check if skopeo is available
-    if ! command -v skopeo &> /dev/null; then
-        error "skopeo is not installed. Install with: brew install skopeo"
-    fi
-    
-    # Build with buildkit disabled (helps with compatibility)
-    # Use Dockerfile.prebuilt since we already have the compiled binary and frontend
-    log "  Building Docker image..."
-    DOCKER_BUILDKIT=0 docker build --platform linux/amd64 \
-        -f Dockerfile.prebuilt --build-arg BINARY="$BINARY_NAME" \
-        -t dns-server:chr .
-    
-    # MikroTik requires Docker v1 format (layer.tar), not OCI format (blobs/sha256/)
-    # Use skopeo to convert from Docker daemon to docker-archive (v1) format
-    log "  Converting to Docker v1 format (required for MikroTik)..."
     DOCKER_IMAGE_TAR="/tmp/dns-server-chr.tar"
-    rm -f "$DOCKER_IMAGE_TAR"  # Remove old file - skopeo can't overwrite
-    # skopeo ignores docker contexts (e.g. Colima), so pass the active endpoint
-    local daemon_host
-    daemon_host="${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)}"
-    if [ -n "$daemon_host" ]; then
-        skopeo copy --src-daemon-host "$daemon_host" docker-daemon:dns-server:chr "docker-archive:$DOCKER_IMAGE_TAR"
+    rm -f "$DOCKER_IMAGE_TAR"  # neither tool overwrites an existing archive
+
+    # Use Dockerfile.prebuilt since we already have the compiled binary and frontend.
+    # MikroTik requires the Docker v1 archive format (layer.tar), not OCI
+    # (blobs/sha256/). Podman writes that directly; with Docker, skopeo converts.
+    if command -v podman &> /dev/null && ! command -v docker &> /dev/null; then
+        if ! podman info &> /dev/null; then
+            log "  Starting podman machine..."
+            podman machine start || error "Could not start podman machine. Run: podman machine init && podman machine start"
+        fi
+        log "  Building image with podman..."
+        # --format docker keeps the HEALTHCHECK, which OCI images drop
+        podman build --format docker --platform linux/amd64 \
+            -f Dockerfile.prebuilt --build-arg BINARY="$BINARY_NAME" \
+            -t dns-server:chr .
+        log "  Saving as Docker v1 archive (required for MikroTik)..."
+        podman save --format docker-archive -o "$DOCKER_IMAGE_TAR" localhost/dns-server:chr
+    elif command -v docker &> /dev/null; then
+        if ! command -v skopeo &> /dev/null; then
+            error "skopeo is not installed. Install with: brew install skopeo"
+        fi
+        log "  Building image with docker..."
+        DOCKER_BUILDKIT=0 docker build --platform linux/amd64 \
+            -f Dockerfile.prebuilt --build-arg BINARY="$BINARY_NAME" \
+            -t dns-server:chr .
+        log "  Converting to Docker v1 format (required for MikroTik)..."
+        # skopeo ignores docker contexts (e.g. Colima), so pass the active endpoint
+        local daemon_host
+        daemon_host="${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)}"
+        if [ -n "$daemon_host" ]; then
+            skopeo copy --src-daemon-host "$daemon_host" docker-daemon:dns-server:chr "docker-archive:$DOCKER_IMAGE_TAR"
+        else
+            skopeo copy docker-daemon:dns-server:chr "docker-archive:$DOCKER_IMAGE_TAR"
+        fi
     else
-        skopeo copy docker-daemon:dns-server:chr "docker-archive:$DOCKER_IMAGE_TAR"
+        error "Neither podman nor docker is installed. Install with: brew install podman"
     fi
-    
-    log "  Docker image built: $DOCKER_IMAGE_TAR"
+
+    log "  Image built: $DOCKER_IMAGE_TAR"
 }
 
 chr_ssh() { ssh ${CHR_SSH_OPTS[@]+"${CHR_SSH_OPTS[@]}"} "$@"; }
@@ -299,13 +316,13 @@ deploy_to_chr() {
     
     # Build Docker image (unless skip-build or image already exists from pre-build)
     local tar_path="/tmp/dns-server-chr.tar"
+    # The image only packages the binary and frontend already built, so it
+    # is built even with --skip-build.
     if [ -f "$tar_path" ]; then
         log "  Using existing Docker image: $tar_path"
-    elif [ "$SKIP_BUILD" = false ]; then
+    else
         build_docker_image
         tar_path="$DOCKER_IMAGE_TAR"
-    else
-        error "Docker image not found: $tar_path. Run without --skip-build first."
     fi
     
     # Get current container number - check by name OR by root-dir (in case name differs)
@@ -386,7 +403,7 @@ deploy_to_chr() {
     
     # Configure container
     log "  Configuring container $container_num..."
-    chr_ssh "$chr_server" "/container/set $container_num mountlists=$CHR_MOUNTLIST start-on-boot=yes logging=yes"
+    chr_ssh "$chr_server" "/container/set $container_num mountlists=$CHR_MOUNTLIST envlists=$CHR_ENVLIST memory-max=$CHR_MEMORY_MAX start-on-boot=yes logging=yes"
     
     # Start container
     log "  Starting container..."
