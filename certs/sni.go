@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -276,8 +277,28 @@ func (m *SNIManager) getOrCreateSelfSigned(domain string) (*tls.Certificate, err
 	return cert, nil
 }
 
+// acmeEligible reports whether a public CA could issue a certificate for
+// domain. Anything else (localhost, bare hostnames, IP addresses, private
+// suffixes) only produces a rejected order; the container healthcheck hit
+// https://localhost every 30s and sent Let's Encrypt a doomed order each time.
+func acmeEligible(domain string) bool {
+	d := strings.ToLower(strings.TrimSuffix(domain, "."))
+	if d == "" || !strings.Contains(d, ".") || net.ParseIP(d) != nil {
+		return false
+	}
+	for _, suffix := range []string{".localhost", ".local", ".lan", ".internal", ".home.arpa", ".arpa"} {
+		if strings.HasSuffix(d, suffix) {
+			return false
+		}
+	}
+	return true
+}
+
 // startACMERequest starts an ACME certificate request in the background
 func (m *SNIManager) startACMERequest(domain string) {
+	if !acmeEligible(domain) {
+		return
+	}
 	// Check if request is already pending
 	m.pendingMu.Lock()
 	if m.pendingACME[domain] {
