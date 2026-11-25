@@ -34,11 +34,13 @@ CHR_CONTAINER_DIR="${CHR_CONTAINER_DIR:-disk1/containers}"
 CHR_CONTAINER_NAME="${CHR_CONTAINER_NAME:-dns-server}"
 CHR_VETH="${CHR_VETH:-veth-dns}"
 CHR_MOUNTLIST="${CHR_MOUNTLIST:-dns-data}"
-# The CHR has 2 GiB shared with RouterOS and Routinator. Without a cap the
-# kernel OOM-kills dns-server (it was down Nov 1-11, 2026). The env list holds
-# GOMEMLIMIT so the Go GC works to stay under the cap.
+# The CHR has 2 GiB shared with RouterOS and its full BGP tables. Without a
+# cap the kernel OOM-kills dns-server (it was down Nov 1-11, 2026). The env
+# list holds GOMEMLIMIT so the Go GC works to stay under the cap. The cap also
+# has to cover the mmapped blocklist.db (~300 MiB): 450MiB was OOM-killed in
+# Nov 2026, so it was raised to 700MiB once Routinator moved to ssdnode-1.
 CHR_ENVLIST="${CHR_ENVLIST:-dns-envs}"
-CHR_MEMORY_MAX="${CHR_MEMORY_MAX:-450MiB}"
+CHR_MEMORY_MAX="${CHR_MEMORY_MAX:-700MiB}"
 # Optional SSH jump host for the CHR (e.g. dns@23.148.184.39), for when this
 # machine's route to Paradox arrives from outside the CHR's mgmt-allowed list
 CHR_JUMP="${CHR_JUMP:-}"
