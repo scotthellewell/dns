@@ -97,11 +97,15 @@ func TestAppendRecursiveBogusIsServfail(t *testing.T) {
 		t.Error("bogus response carries answers")
 	}
 
-	// Ordinary failures stay NOERROR with no answer
+	// Ordinary failures are SERVFAIL too: an empty NOERROR would be cached by
+	// clients as "this name has no records of the type"
 	m = clientReply(true)
 	appendRecursive(m, nil, errors.New("timeout"))
-	if m.Rcode != dns.RcodeSuccess {
-		t.Fatalf("rcode = %s, want NOERROR", dns.RcodeToString[m.Rcode])
+	if m.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("rcode = %s, want SERVFAIL", dns.RcodeToString[m.Rcode])
+	}
+	if m.Authoritative {
+		t.Error("SERVFAIL for a recursive name marked authoritative")
 	}
 }
 

@@ -4,6 +4,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"github.com/miekg/dns"
 )
 
 // Entry represents a cached DNS response
@@ -12,8 +14,11 @@ type Entry struct {
 	CNAMEs     []string
 	TTL        uint32
 	ExpiresAt  time.Time
-	Negative   bool      // True if this is a negative cache entry (NXDOMAIN/NODATA)
+	Negative   bool      // True if this is a negative cache entry (NXDOMAIN/NODATA, bogus or failed)
 	Bogus      bool      // True if the negative entry is a DNSSEC validation failure
+	NXDomain   bool      // True if the negative entry is an NXDOMAIN (else NODATA)
+	Failed     bool      // True if the lookup failed (timeouts, SERVFAIL): answered SERVFAIL, never as "no records"
+	SOA        *dns.SOA  // The SOA that came with a NXDOMAIN/NODATA answer, for the client's authority section
 	HitCount   int       // Number of times this entry has been accessed
 	LastAccess time.Time // When this entry was last accessed
 	Fetching   bool      // True if this entry is being refreshed in background
@@ -71,45 +76,24 @@ func (c *Cache) Get(key string) (*Entry, bool, bool) {
 	entry.LastAccess = now
 
 	// Check if expired
-	expired := now.After(entry.ExpiresAt)
-
-	if expired {
-		// Check if within stale window
-		if c.staleAge > 0 && now.Before(entry.ExpiresAt.Add(c.staleAge)) {
-			// Return stale entry with TTL of 1 (indicates stale)
-			return &Entry{
-				IPs:        entry.IPs,
-				CNAMEs:     entry.CNAMEs,
-				TTL:        1, // Stale
-				ExpiresAt:  entry.ExpiresAt,
-				Negative:   entry.Negative,
-				Bogus:      entry.Bogus,
-				HitCount:   entry.HitCount,
-				LastAccess: entry.LastAccess,
-				Fetching:   entry.Fetching,
-			}, true, true
+	if now.After(entry.ExpiresAt) {
+		// Serve stale (RFC 8767) only for positive answers: a stale "no such
+		// record" or a stale failure is never better than asking again.
+		if !entry.Negative && c.staleAge > 0 && now.Before(entry.ExpiresAt.Add(c.staleAge)) {
+			cp := *entry
+			cp.TTL = 1 // Stale
+			return &cp, true, true
 		}
 		return nil, false, false
 	}
 
-	// Calculate remaining TTL
-	remaining := uint32(time.Until(entry.ExpiresAt).Seconds())
-	if remaining == 0 {
-		remaining = 1
+	// Return a copy with the remaining TTL
+	cp := *entry
+	cp.TTL = uint32(time.Until(entry.ExpiresAt).Seconds())
+	if cp.TTL == 0 {
+		cp.TTL = 1
 	}
-
-	// Return a copy with adjusted TTL
-	return &Entry{
-		IPs:        entry.IPs,
-		CNAMEs:     entry.CNAMEs,
-		TTL:        remaining,
-		ExpiresAt:  entry.ExpiresAt,
-		Negative:   entry.Negative,
-		Bogus:      entry.Bogus,
-		HitCount:   entry.HitCount,
-		LastAccess: entry.LastAccess,
-		Fetching:   entry.Fetching,
-	}, false, true
+	return &cp, false, true
 }
 
 // Set stores an entry in the cache
@@ -120,6 +104,30 @@ func (c *Cache) Set(key string, ips []net.IP, cnames []string, ttl uint32) {
 // SetNegative stores a negative cache entry (NXDOMAIN/NODATA)
 func (c *Cache) SetNegative(key string, ttl uint32) {
 	c.SetWithNegative(key, nil, nil, ttl, true)
+}
+
+// SetNegativeAnswer stores a real negative answer: NXDOMAIN, or NODATA (the
+// name exists without records of this type), with the SOA that came with it.
+func (c *Cache) SetNegativeAnswer(key string, ttl uint32, nxdomain bool, soa *dns.SOA) {
+	c.SetWithNegative(key, nil, nil, ttl, true)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.entries[key]; ok {
+		e.NXDomain = nxdomain
+		e.SOA = soa
+	}
+}
+
+// SetFailed stores a short-lived entry for a lookup that got no usable answer
+// (timeouts, SERVFAIL or REFUSED from every server), so a burst of repeat
+// queries gets SERVFAIL without each one waiting on the upstream again.
+func (c *Cache) SetFailed(key string, ttl uint32) {
+	c.SetWithNegative(key, nil, nil, ttl, true)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.entries[key]; ok {
+		e.Failed = true
+	}
 }
 
 // SetBogus stores a negative entry for an answer that failed DNSSEC validation,

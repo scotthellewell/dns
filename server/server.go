@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -970,8 +969,9 @@ func (s *Server) handleRequest(w dns.ResponseWriter, r *dns.Msg) {
 	if len(m.Answer) == 0 && len(r.Question) > 0 {
 		qname := r.Question[0].Name
 		isAuth := s.isAuthoritative(qname, cfg)
-		// Check if this is an authoritative zone and if the name exists
-		if isAuth {
+		// Check if this is an authoritative zone and if the name exists. A
+		// SERVFAIL set while following one of our CNAMEs out of the zone stands.
+		if isAuth && m.Rcode != dns.RcodeServerFailure {
 			// For authoritative zones, check if name exists
 			resolver := s.getResolver()
 			dnssecMgr := s.getDNSSEC()
@@ -1083,8 +1083,10 @@ func (s *Server) handleRequest(w dns.ResponseWriter, r *dns.Msg) {
 			}
 			return
 		}
-		// Not authoritative: keep the rcode set by recursion (NOERROR, or
-		// SERVFAIL for a DNSSEC validation failure)
+		// Not authoritative: keep the rcode set by recursion (NODATA,
+		// NXDOMAIN or SERVFAIL), and never claim authority for a name we
+		// don't serve.
+		m.Authoritative = false
 	}
 
 	// Sign response if DNSSEC is requested and we have keys
@@ -1282,6 +1284,10 @@ func (s *Server) handleA(m *dns.Msg, q dns.Question) {
 			}
 		}
 	}
+
+	if len(m.Answer) == 0 {
+		applyRecursionOutcome(m, result)
+	}
 }
 
 // handleAAAA handles AAAA (IPv6 forward) queries
@@ -1420,6 +1426,49 @@ func (s *Server) handleAAAA(m *dns.Msg, q dns.Question) {
 			}
 		}
 	}
+
+	if len(m.Answer) == 0 {
+		applyRecursionOutcome(m, result)
+	}
+}
+
+// applyRecursionOutcome sets the rcode and authority section for an A/AAAA
+// query that recursion answered with no records. A lookup that failed is
+// SERVFAIL, never an empty NOERROR: a client caches an empty answer as "this
+// name has no address" (RFC 2308), which is what made names such as
+// ssh.dev.azure.com intermittently unresolvable. A real NXDOMAIN or NODATA
+// carries the upstream SOA so the client caches it for the zone's negative TTL.
+func applyRecursionOutcome(m *dns.Msg, result recurse.Result) {
+	switch result.Status {
+	case recurse.StatusFailed, recurse.StatusBogus:
+		m.Rcode = dns.RcodeServerFailure
+	case recurse.StatusRefused:
+		m.Rcode = dns.RcodeRefused
+	case recurse.StatusNXDomain:
+		m.Rcode = dns.RcodeNameError
+		appendNegativeSOA(m, result.SOA, result.TTL)
+	case recurse.StatusNoData:
+		appendNegativeSOA(m, result.SOA, result.TTL)
+	default:
+		return // local-only lookup: the authoritative path decides
+	}
+	m.Authoritative = false
+}
+
+// appendNegativeSOA puts the upstream SOA of a negative answer in the authority
+// section, with its TTL counted down to what is left in our cache.
+func appendNegativeSOA(m *dns.Msg, soa *dns.SOA, remaining uint32) {
+	if soa == nil {
+		return
+	}
+	cp := dns.Copy(soa).(*dns.SOA)
+	if remaining > 0 && remaining < cp.Hdr.Ttl {
+		cp.Hdr.Ttl = remaining
+	}
+	if cp.Minttl > cp.Hdr.Ttl {
+		cp.Minttl = cp.Hdr.Ttl
+	}
+	m.Ns = append(m.Ns, cp)
 }
 
 // appendRecursive copies a recursive answer into m. The upstream OPT record is
@@ -1427,13 +1476,17 @@ func (s *Server) handleAAAA(m *dns.Msg, q dns.Question) {
 // ask for, and the response is marked non-authoritative. An answer that failed
 // DNSSEC validation becomes SERVFAIL.
 func appendRecursive(m *dns.Msg, resp *dns.Msg, err error) {
-	if errors.Is(err, recurse.ErrDNSSECBogus) {
+	// A DNSSEC-bogus answer, and a lookup that got no answer at all, are
+	// SERVFAIL: never an empty NOERROR, which clients cache as "no records".
+	if err != nil || resp == nil {
 		m.Rcode = dns.RcodeServerFailure
 		m.Authoritative = false
 		return
 	}
-	if err != nil || resp == nil || len(resp.Answer) == 0 {
-		return
+	// NXDOMAIN keeps its rcode; NXDOMAIN and NODATA keep the upstream SOA
+	// (copied below from resp.Ns) so clients cache them for the zone's negative TTL.
+	if resp.Rcode == dns.RcodeNameError {
+		m.Rcode = dns.RcodeNameError
 	}
 	opt := m.IsEdns0()
 	wantDNSSEC := opt != nil && opt.Do()

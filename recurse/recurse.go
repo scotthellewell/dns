@@ -61,11 +61,12 @@ type Resolver struct {
 	config      config.ParsedRecursion
 	client      *dns.Client
 	servers     []string
-	iterative   bool                 // true if doing iterative resolution from root
-	cache       *cache.Cache         // TTL-based response cache
-	validator   *dnssecval.Validator // DNSSEC validator
-	delegations sync.Map             // zone name -> *delegation (cached NS records)
-	nsResolve   singleflight.Group   // dedup concurrent NS IP resolutions
+	iterative   bool                                                      // true if doing iterative resolution from root
+	cache       *cache.Cache                                              // TTL-based response cache
+	validator   *dnssecval.Validator                                      // DNSSEC validator
+	validateFn  func(*dns.Msg, string, uint16) dnssecval.ValidationResult // test seam; nil in production
+	delegations sync.Map                                                  // zone name -> *delegation (cached NS records)
+	nsResolve   singleflight.Group                                        // dedup concurrent NS IP resolutions
 }
 
 // New creates a new recursive resolver. anchors holds the long-lived root
@@ -147,10 +148,10 @@ func (r *Resolver) resolveNSIP(nsName string) ([]net.IP, uint32, bool) {
 		if entry, _, ok := r.cache.Get(cacheKey); ok && !entry.Negative && len(entry.IPs) > 0 {
 			return &nsResult{ips: entry.IPs, ttl: entry.TTL}, nil
 		}
-		ips, _, ttl, found, _ := r.queryIterative(nsName, dns.TypeA, rootServers, 0)
-		if found && len(ips) > 0 {
-			r.cache.Set(cacheKey, ips, nil, ttl)
-			return &nsResult{ips: ips, ttl: ttl}, nil
+		lk := r.queryIterative(nsName, dns.TypeA, rootServers, 0)
+		if lk.status == StatusFound && len(lk.ips) > 0 {
+			r.cache.Set(cacheKey, lk.ips, nil, lk.ttl)
+			return &nsResult{ips: lk.ips, ttl: lk.ttl}, nil
 		}
 		return nil, errors.New("NS resolution failed")
 	})
@@ -354,12 +355,98 @@ func (r *Resolver) extractDelegationAddrs(resp *dns.Msg) []string {
 	return servers
 }
 
+// Status says what a recursive lookup established. Only StatusFound has
+// records; the server turns each of the others into its own response
+// (NODATA, NXDOMAIN, SERVFAIL or REFUSED), never into an empty answer.
+type Status int
+
+const (
+	StatusNone     Status = iota // nothing was looked up (a local-only miss)
+	StatusFound                  // records found
+	StatusNoData                 // the name exists, without records of this type
+	StatusNXDomain               // the name does not exist
+	StatusFailed                 // no usable answer: timeouts, SERVFAIL/REFUSED from every server, too deep
+	StatusBogus                  // the answer failed DNSSEC validation
+	StatusRefused                // recursion is off, or not allowed for this name (partial mode)
+)
+
+// validate checks an answer's DNSSEC. Tests replace validateFn to accept the
+// unsigned answers of a fake upstream (which can never chain to the real root).
+func (r *Resolver) validate(resp *dns.Msg, name string, qtype uint16) dnssecval.ValidationResult {
+	if r.validateFn != nil {
+		return r.validateFn(resp, name, qtype)
+	}
+	return r.validator.ValidateResponse(resp, name, qtype)
+}
+
+// lookup is what one external query established.
+type lookup struct {
+	ips    []net.IP
+	cnames []string
+	ttl    uint32
+	status Status
+	soa    *dns.SOA
+}
+
+func failedLookup() lookup { return lookup{status: StatusFailed} }
+
+// negativeLookup reads a NXDOMAIN or NODATA answer, keeping its SOA.
+func negativeLookup(resp *dns.Msg) lookup {
+	lk := lookup{status: StatusNoData}
+	if resp.Rcode == dns.RcodeNameError {
+		lk.status = StatusNXDomain
+	}
+	for _, rr := range resp.Ns {
+		if soa, ok := rr.(*dns.SOA); ok {
+			lk.soa = soa
+			break
+		}
+	}
+	return lk
+}
+
+// negativeTTL is how long a NXDOMAIN/NODATA may be cached: the lower of the
+// SOA record's TTL and its MINIMUM field (RFC 2308 s5).
+func negativeTTL(soa *dns.SOA) uint32 {
+	if soa == nil {
+		return defaultNegativeTTL
+	}
+	ttl := soa.Hdr.Ttl
+	if soa.Minttl < ttl {
+		ttl = soa.Minttl
+	}
+	if ttl == 0 {
+		ttl = 1
+	}
+	return ttl
+}
+
+// chainEnd is what a query for a name whose CNAME chain ends in target
+// establishes, given what was found for target. A target that does not exist,
+// or has no records of the type, is NODATA for the name asked about: that
+// name exists (it is the CNAME).
+func chainEnd(target lookup) lookup {
+	if target.status == StatusNXDomain {
+		target.status = StatusNoData
+	}
+	return target
+}
+
+// failedCacheTTL is how long a failed lookup is remembered, so a burst of
+// retries is answered SERVFAIL without each waiting on the upstream again.
+const failedCacheTTL = 5
+
+// defaultNegativeTTL is used for a negative answer that came without an SOA.
+const defaultNegativeTTL = 30
+
 // Result holds the result of a recursive query
 type Result struct {
 	IPs       []net.IP // Resolved IP addresses
 	CNAMEs    []string // CNAME chain followed
 	TTL       uint32   // Minimum TTL from the chain
 	Found     bool     // Whether resolution succeeded
+	Status    Status   // What the lookup established (see Status)
+	SOA       *dns.SOA // For StatusNoData/StatusNXDomain: the SOA to put in the authority section
 	FromLocal bool     // Whether result came from local resolution
 	Secure    bool     // DNSSEC validated
 	Insecure  bool     // Zone not signed
@@ -393,6 +480,7 @@ func (r *Resolver) resolve(name string, qtype uint16, depth int, forceExternal b
 	result := Result{TTL: 0xFFFFFFFF}
 
 	if depth > r.config.MaxDepth {
+		result.Status = StatusFailed
 		return result
 	}
 
@@ -409,6 +497,7 @@ func (r *Resolver) resolve(name string, qtype uint16, depth int, forceExternal b
 			result.TTL = ttl
 		}
 		result.Found = true
+		result.Status = StatusFound
 		result.FromLocal = true
 		return result
 	}
@@ -429,11 +518,14 @@ func (r *Resolver) resolve(name string, qtype uint16, depth int, forceExternal b
 		result.Found = subResult.Found
 		result.FromLocal = subResult.FromLocal
 		result.Bogus = subResult.Bogus
+		result.Status = chainEnd(lookup{status: subResult.Status}).status
+		result.SOA = subResult.SOA
 		return result
 	}
 
 	// Not found locally, check if we should do external resolution
 	if !r.config.Enabled {
+		result.Status = StatusRefused
 		return result
 	}
 
@@ -443,25 +535,37 @@ func (r *Resolver) resolve(name string, qtype uint16, depth int, forceExternal b
 	// This prevents us from being an open resolver for arbitrary queries
 	if r.config.Mode == config.RecursionModePartial && depth == 0 && !forceExternal {
 		// Not following a CNAME and not explicitly allowed - don't recurse
+		result.Status = StatusRefused
 		return result
 	}
 
 	// Check cache first
 	cacheKey := cache.Key(name, qtype)
 	if entry, stale, ok := r.cache.Get(cacheKey); ok {
-		// Handle negative cache entries
 		if entry.Negative {
-			// Return empty result for negative cache hit
 			result.Bogus = entry.Bogus
+			result.TTL = entry.TTL
+			result.SOA = entry.SOA
+			switch {
+			case entry.Bogus:
+				result.Status = StatusBogus
+			case entry.Failed:
+				result.Status = StatusFailed
+			case entry.NXDomain:
+				result.Status = StatusNXDomain
+			default:
+				result.Status = StatusNoData
+			}
 			return result
 		}
 
-		// If entry is stale, trigger background refresh
+		// If entry is stale, refresh it in the background (and keep serving it
+		// if the refresh fails)
 		if stale && !entry.Fetching {
 			r.cache.MarkFetching(cacheKey, true)
 			go func() {
 				defer r.cache.MarkFetching(cacheKey, false)
-				r.queryExternal(name, qtype, depth)
+				r.fetch(name, qtype, depth, true)
 			}()
 		}
 
@@ -469,40 +573,57 @@ func (r *Resolver) resolve(name string, qtype uint16, depth int, forceExternal b
 		result.CNAMEs = entry.CNAMEs
 		result.TTL = entry.TTL
 		result.Found = true
+		result.Status = StatusFound
 		result.FromLocal = false
 		return result
 	}
 
-	// Query upstream servers
-	ips, cnames, ttl, found, bogus := r.queryExternal(name, qtype, depth)
-	if bogus {
-		result.Bogus = true
-		r.cache.SetBogus(cacheKey, 60)
-	} else if found {
-		result.IPs = ips
-		result.CNAMEs = append(result.CNAMEs, cnames...)
-		if ttl < result.TTL {
-			result.TTL = ttl
+	lk := r.fetch(name, qtype, depth, false)
+	result.Status = lk.status
+	switch lk.status {
+	case StatusFound:
+		result.IPs = lk.ips
+		result.CNAMEs = append(result.CNAMEs, lk.cnames...)
+		if lk.ttl < result.TTL {
+			result.TTL = lk.ttl
 		}
 		result.Found = true
 		result.FromLocal = false
-
-		// Cache the result
-		r.cache.Set(cacheKey, ips, cnames, ttl)
-	} else {
-		// Cache negative result to prevent repeated lookups
-		// Use SOA minimum TTL or 60 seconds as default
-		negativeTTL := uint32(60)
-		r.cache.SetNegative(cacheKey, negativeTTL)
+	case StatusBogus:
+		result.Bogus = true
+	case StatusNoData, StatusNXDomain:
+		result.SOA = lk.soa
+		result.TTL = negativeTTL(lk.soa)
 	}
-
 	return result
 }
 
+// fetch queries upstream and caches what it established. A failure is cached
+// only briefly, and never over a usable entry when keepOnFailure is set (a
+// background refresh of a stale answer keeps serving it).
+func (r *Resolver) fetch(name string, qtype uint16, depth int, keepOnFailure bool) lookup {
+	key := cache.Key(name, qtype)
+	lk := r.queryExternal(name, qtype, depth)
+	switch lk.status {
+	case StatusFound:
+		r.cache.Set(key, lk.ips, lk.cnames, lk.ttl)
+	case StatusBogus:
+		r.cache.SetBogus(key, 60)
+	case StatusNoData, StatusNXDomain:
+		r.cache.SetNegativeAnswer(key, negativeTTL(lk.soa), lk.status == StatusNXDomain, lk.soa)
+	default:
+		log.Printf("[recurse] lookup failed: %s %s", name, dns.TypeToString[qtype])
+		if !keepOnFailure {
+			r.cache.SetFailed(key, failedCacheTTL)
+		}
+	}
+	return lk
+}
+
 // queryExternal queries upstream DNS servers
-func (r *Resolver) queryExternal(name string, qtype uint16, depth int) ([]net.IP, []string, uint32, bool, bool) {
+func (r *Resolver) queryExternal(name string, qtype uint16, depth int) lookup {
 	if depth > r.config.MaxDepth {
-		return nil, nil, 0, false, false
+		return failedLookup()
 	}
 
 	if r.iterative {
@@ -512,7 +633,11 @@ func (r *Resolver) queryExternal(name string, qtype uint16, depth int) ([]net.IP
 }
 
 // queryForward queries upstream resolvers (forwarding mode)
-func (r *Resolver) queryForward(name string, qtype uint16, depth int) ([]net.IP, []string, uint32, bool, bool) {
+func (r *Resolver) queryForward(name string, qtype uint16, depth int) lookup {
+	if depth > r.config.MaxDepth {
+		return failedLookup()
+	}
+
 	m := new(dns.Msg)
 	m.SetQuestion(name, qtype)
 	m.RecursionDesired = true
@@ -523,22 +648,30 @@ func (r *Resolver) queryForward(name string, qtype uint16, depth int) ([]net.IP,
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(r.config.Timeout)*time.Second)
 	defer cancel()
 
+	var errs []string
 	for _, server := range r.servers {
 		resp, _, err := r.client.ExchangeContext(ctx, m, server)
 		if err != nil {
+			errs = append(errs, server+": "+err.Error())
 			continue
 		}
 
-		if resp.Rcode != dns.RcodeSuccess {
+		switch resp.Rcode {
+		case dns.RcodeSuccess:
+		case dns.RcodeNameError:
+			return negativeLookup(resp)
+		default:
+			// SERVFAIL, REFUSED...: this server could not answer; try the next
+			errs = append(errs, server+": "+dns.RcodeToString[resp.Rcode])
 			continue
 		}
 
 		// Validate DNSSEC if records are signed
-		valResult := r.validator.ValidateResponse(resp, name, qtype)
+		valResult := r.validate(resp, name, qtype)
 		if valResult.Bogus {
 			// DNSSEC validation failed - return failure
 			log.Printf("DNSSEC: Validation BOGUS for %s: %s", name, valResult.WhyBogus)
-			return nil, nil, 0, false, true
+			return lookup{status: StatusBogus}
 		}
 		if valResult.Secure {
 			log.Printf("DNSSEC: Validated SECURE for %s", name)
@@ -546,36 +679,44 @@ func (r *Resolver) queryForward(name string, qtype uint16, depth int) ([]net.IP,
 
 		ips, cnames, ttl, found := r.extractRecords(resp, qtype)
 		if found {
-			return ips, cnames, ttl, true, false
+			return lookup{ips: ips, cnames: cnames, ttl: ttl, status: StatusFound}
 		}
 
 		// If we only got CNAMEs, follow them
 		if len(cnames) > 0 {
-			finalTarget := r.getFinalCNAMETarget(resp)
-			if finalTarget != "" {
-				moreIPs, moreCNAMEs, moreTTL, found, bogus := r.queryForward(finalTarget, qtype, depth+1)
-				if bogus {
-					return nil, nil, 0, false, true
-				}
-				if found {
-					cnames = append(cnames, moreCNAMEs...)
-					if moreTTL < ttl {
-						ttl = moreTTL
+			if finalTarget := r.getFinalCNAMETarget(resp); finalTarget != "" {
+				more := r.queryForward(finalTarget, qtype, depth+1)
+				if more.status == StatusFound {
+					more.cnames = append(cnames, more.cnames...)
+					if ttl < more.ttl {
+						more.ttl = ttl
 					}
-					return moreIPs, cnames, ttl, true, false
+					return more
 				}
+				if more.status == StatusFailed {
+					errs = append(errs, server+": following "+finalTarget+" failed")
+					continue
+				}
+				return chainEnd(more)
 			}
 		}
+
+		// NOERROR without records of this type: NODATA
+		return negativeLookup(resp)
 	}
 
-	return nil, nil, 0, false, false
+	if len(errs) > 0 {
+		log.Printf("[recurse] forward %s %s failed: %s", name, dns.TypeToString[qtype], strings.Join(errs, "; "))
+	}
+	return failedLookup()
 }
 
 // queryIterative does iterative resolution starting from the given nameservers
 // Queries all servers in parallel and uses the first successful response
-func (r *Resolver) queryIterative(name string, qtype uint16, nameservers []string, depth int) ([]net.IP, []string, uint32, bool, bool) {
+func (r *Resolver) queryIterative(name string, qtype uint16, nameservers []string, depth int) lookup {
 	if depth > maxIterativeDepth {
-		return nil, nil, 0, false, false
+		log.Printf("[recurse] iterative %s %s failed: max depth exceeded", name, dns.TypeToString[qtype])
+		return failedLookup()
 	}
 
 	// If starting from root servers, check for cached delegations to skip
@@ -621,53 +762,57 @@ func (r *Resolver) queryIterative(name string, qtype uint16, nameservers []strin
 	// Collect results, use first successful one
 	var lastResp *dns.Msg
 	received := 0
-	var errors []string
+	var errs []string
+	var chainFailed bool
 queryLoop:
 	for received < len(nameservers) {
 		select {
 		case result := <-results:
 			received++
 			if result.err != nil {
-				errors = append(errors, result.server+":"+result.err.Error())
+				errs = append(errs, result.server+": "+result.err.Error())
 				continue
 			}
 			if result.resp == nil {
-				errors = append(errors, result.server+":nil-resp")
+				errs = append(errs, result.server+": nil response")
 				continue
 			}
 
-			// Check for authoritative answer with records
+			// Answer with records
 			if result.resp.Rcode == dns.RcodeSuccess && len(result.resp.Answer) > 0 {
-				cancel() // Cancel other pending queries
-
 				// Validate DNSSEC if records are signed
-				valResult := r.validator.ValidateResponse(result.resp, name, qtype)
+				valResult := r.validate(result.resp, name, qtype)
 				if valResult.Bogus {
 					// DNSSEC validation failed - do NOT return results
+					cancel()
 					log.Printf("DNSSEC: Validation BOGUS for %s: %s", name, valResult.WhyBogus)
-					return nil, nil, 0, false, true
+					return lookup{status: StatusBogus}
 				}
 
 				ips, cnames, ttl, found := r.extractRecords(result.resp, qtype)
 				if found {
-					return ips, cnames, ttl, true, false
+					cancel() // Cancel other pending queries
+					return lookup{ips: ips, cnames: cnames, ttl: ttl, status: StatusFound}
 				}
 
 				// If we got CNAMEs, follow them
 				if len(cnames) > 0 {
-					finalTarget := r.getFinalCNAMETarget(result.resp)
-					if finalTarget != "" {
-						moreIPs, moreCNAMEs, moreTTL, found, bogus := r.queryIterative(finalTarget, qtype, rootServers, depth+1)
-						if bogus {
-							return nil, nil, 0, false, true
-						}
-						if found {
-							cnames = append(cnames, moreCNAMEs...)
-							if moreTTL < ttl {
-								ttl = moreTTL
+					if finalTarget := r.getFinalCNAMETarget(result.resp); finalTarget != "" {
+						cancel()
+						more := r.queryIterative(finalTarget, qtype, rootServers, depth+1)
+						if more.status == StatusFound {
+							more.cnames = append(cnames, more.cnames...)
+							if ttl < more.ttl {
+								more.ttl = ttl
 							}
-							return moreIPs, cnames, ttl, true, false
+							return more
 						}
+						if more.status == StatusFailed {
+							chainFailed = true
+							errs = append(errs, result.server+": following "+finalTarget+" failed")
+							break queryLoop
+						}
+						return chainEnd(more)
 					}
 				}
 			}
@@ -680,21 +825,23 @@ queryLoop:
 					r.setDelegation(zone, nextServers, ttl)
 					cancel() // Cancel other pending queries
 					return r.queryIterative(name, qtype, nextServers, depth+1)
-				} else {
-					// Log NS names that couldn't be resolved
-					var nsNames []string
-					for _, rr := range result.resp.Ns {
-						if ns, ok := rr.(*dns.NS); ok {
-							nsNames = append(nsNames, ns.Ns)
-						}
-					}
 				}
 			}
 
 			// NXDOMAIN - authoritative negative answer
 			if result.resp.Rcode == dns.RcodeNameError {
 				cancel()
-				return nil, nil, 0, false, false
+				return negativeLookup(result.resp)
+			}
+
+			// NODATA: the zone's own server says the name has no records of this type
+			if result.resp.Rcode == dns.RcodeSuccess && result.resp.Authoritative && len(result.resp.Answer) == 0 {
+				cancel()
+				return negativeLookup(result.resp)
+			}
+
+			if result.resp.Rcode != dns.RcodeSuccess {
+				errs = append(errs, result.server+": "+dns.RcodeToString[result.resp.Rcode])
 			}
 
 			// Keep track of last response for fallback
@@ -702,12 +849,13 @@ queryLoop:
 
 		case <-ctx.Done():
 			// Timeout waiting for responses
+			errs = append(errs, fmt.Sprintf("timed out with %d of %d servers answered", received, len(nameservers)))
 			break queryLoop
 		}
 	}
 
 	// If we got a response but couldn't use it, try delegation from last response
-	if lastResp != nil && len(lastResp.Ns) > 0 {
+	if !chainFailed && lastResp != nil && len(lastResp.Ns) > 0 {
 		nextServers, zone, ttl := r.extractDelegationWithZone(lastResp)
 		if len(nextServers) > 0 {
 			// Cache this delegation for future lookups
@@ -716,7 +864,8 @@ queryLoop:
 		}
 	}
 
-	return nil, nil, 0, false, false
+	log.Printf("[recurse] iterative %s %s failed: %s", name, dns.TypeToString[qtype], strings.Join(errs, "; "))
+	return failedLookup()
 }
 
 func min(a, b int) int {
@@ -862,7 +1011,7 @@ func (r *Resolver) QueryAny(name string, qtype uint16) (*dns.Msg, error) {
 
 	// Validate DNSSEC if records are signed
 	if resp.Rcode == dns.RcodeSuccess && len(resp.Answer) > 0 {
-		if valResult := r.validator.ValidateResponse(resp, name, qtype); valResult.Bogus {
+		if valResult := r.validate(resp, name, qtype); valResult.Bogus {
 			log.Printf("DNSSEC: Validation BOGUS for %s: %s", name, valResult.WhyBogus)
 			return nil, fmt.Errorf("%w for %s: %s", ErrDNSSECBogus, name, valResult.WhyBogus)
 		}
@@ -1052,11 +1201,11 @@ func (r *Resolver) Prefetch(domains []string) (cached int, errors int) {
 			defer func() { <-semaphore }() // Release
 
 			// Resolve A record
-			ips, _, ttl, found, _ := r.queryExternal(dns.Fqdn(d), dns.TypeA, 0)
+			lk := r.fetch(strings.ToLower(dns.Fqdn(d)), dns.TypeA, 0, true)
 			mu.Lock()
-			if found && len(ips) > 0 {
+			if lk.status == StatusFound && len(lk.ips) > 0 {
 				cachedCount++
-				log.Printf("[prefetch] Cached %s (%d IPs, TTL: %ds)", d, len(ips), ttl)
+				log.Printf("[prefetch] Cached %s (%d IPs, TTL: %ds)", d, len(lk.ips), lk.ttl)
 			} else {
 				errorCount++
 			}
@@ -1132,13 +1281,13 @@ func (r *Resolver) prefetchLoop() {
 			r.cache.MarkFetching(candidate.Key, true)
 
 			// Do the refresh
-			ips, _, ttl, found, _ := r.queryExternal(name, qtype, 0)
+			lk := r.fetch(name, qtype, 0, true)
 
 			r.cache.MarkFetching(candidate.Key, false)
 
-			if found && len(ips) > 0 {
+			if lk.status == StatusFound && len(lk.ips) > 0 {
 				refreshed++
-				log.Printf("[prefetch] Refreshed %s (hits: %d, new TTL: %ds)", name, candidate.HitCount, ttl)
+				log.Printf("[prefetch] Refreshed %s (hits: %d, new TTL: %ds)", name, candidate.HitCount, lk.ttl)
 			}
 		}
 
