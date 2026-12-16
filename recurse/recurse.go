@@ -436,6 +436,9 @@ func chainEnd(target lookup) lookup {
 // retries is answered SERVFAIL without each waiting on the upstream again.
 const failedCacheTTL = 5
 
+// maxNSResolve caps how many glueless NS names of one zone are resolved.
+const maxNSResolve = 8
+
 // defaultNegativeTTL is used for a negative answer that came without an SOA.
 const defaultNegativeTTL = 30
 
@@ -920,17 +923,31 @@ func (r *Resolver) extractDelegationWithZone(resp *dns.Msg) ([]string, string, u
 	// Return IPv4 first, then IPv6 as fallback
 	servers := append(ipv4Servers, ipv6Servers...)
 
-	// If no glue records, resolve the NS names
+	// No glue (the NS names are outside the zone, as with every Azure DNS
+	// zone): resolve every NS name, in parallel. Using only the first one left
+	// each such zone with a single server for up to an hour, so one lost UDP
+	// packet (5-20% to some anycast addresses) failed the whole lookup;
+	// queryIterative asks all of a zone's servers at once and takes the first answer.
 	if len(servers) == 0 && len(nsNames) > 0 {
-		// Try to resolve the first NS name (avoid infinite recursion)
-		for _, nsName := range nsNames {
-			ips, _, found := r.resolveNSIP(nsName)
-			if found {
-				for _, ip := range ips {
-					servers = append(servers, ip.String()+":53")
+		if len(nsNames) > maxNSResolve {
+			nsNames = nsNames[:maxNSResolve]
+		}
+		found := make([][]string, len(nsNames))
+		var wg sync.WaitGroup
+		for i, nsName := range nsNames {
+			wg.Add(1)
+			go func(i int, nsName string) {
+				defer wg.Done()
+				if ips, _, ok := r.resolveNSIP(nsName); ok {
+					for _, ip := range ips {
+						found[i] = append(found[i], ip.String()+":53")
+					}
 				}
-				break
-			}
+			}(i, nsName)
+		}
+		wg.Wait()
+		for _, addrs := range found {
+			servers = append(servers, addrs...)
 		}
 	}
 

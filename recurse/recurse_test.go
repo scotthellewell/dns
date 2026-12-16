@@ -126,3 +126,23 @@ func TestNegativeTTLUsesSOAMinimum(t *testing.T) {
 		t.Errorf("negativeTTL(nil) = %d, want %d", got, defaultNegativeTTL)
 	}
 }
+
+// A referral without glue (every Azure DNS zone: its NS names are in
+// azure-dns.com/.net/...) must yield every NS server, not just the first.
+func TestGluelessDelegationUsesEveryNS(t *testing.T) {
+	r := New(config.ParsedRecursion{Enabled: true, Mode: config.RecursionModeFull, Timeout: 1, MaxDepth: 10}, nil)
+	resp := new(dns.Msg)
+	for i, ip := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"} {
+		ns := []string{"ns1.example-dns.com.", "ns2.example-dns.net.", "ns3.example-dns.org.", "ns4.example-dns.info."}[i]
+		rr, _ := dns.NewRR("dev.example. 172800 IN NS " + ns)
+		resp.Ns = append(resp.Ns, rr)
+		r.cache.Set(cache.Key(ns, dns.TypeA), []net.IP{net.ParseIP(ip)}, nil, 300)
+	}
+	servers, zone, _ := r.extractDelegationWithZone(resp)
+	if zone != "dev.example." {
+		t.Errorf("zone = %q", zone)
+	}
+	if len(servers) != 4 {
+		t.Fatalf("got %d servers %v, want all 4 NS addresses", len(servers), servers)
+	}
+}
